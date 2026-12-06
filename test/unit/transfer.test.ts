@@ -197,11 +197,18 @@ describe('TrzszTransfer', () => {
     })
     const append = vi.spyOn(Md5.prototype, 'appendByteArray')
     onTestFinished(() => { append.mockRestore() })
+    let startWrite!: () => void
+    let finishWrite!: () => void
+    const writing = new Promise<void>(resolve => { startWrite = resolve })
+    const written = new Promise<void>(resolve => { finishWrite = resolve })
     const file = {
       getFileName: () => 'x',
       getLocalName: () => 'x',
       isDir: () => false,
-      writeFile: vi.fn(async () => {}),
+      writeFile: vi.fn(async () => {}).mockImplementationOnce(async () => {
+        startWrite()
+        await written
+      }),
       closeFile: vi.fn(),
       deleteFile: vi.fn()
     }
@@ -209,8 +216,15 @@ describe('TrzszTransfer', () => {
     const frames = ['#NUM:1', '#NAME:' + encodeBuffer('x'), '#SIZE:3', '#DATA:2', 'ab#DATA:1', 'c#MD5:' + encodeBuffer(digest)]
     await transfer.sendConfig({ binary: true }, [], 0, 0)
     transfer.addReceivedData(frames.join('\n') + '\n')
-    await transfer.recvFiles(null, async () => file, null)
-    expect(file.writeFile).toHaveBeenCalledBefore(firstChunkAck)
+    const receiving = transfer.recvFiles(null, async () => file, null)
+    await writing
+    try {
+      expect(firstChunkAck).not.toHaveBeenCalled()
+    } finally {
+      finishWrite()
+      await receiving
+    }
+    expect(firstChunkAck).toHaveBeenCalledOnce()
     expect(firstChunkAck).toHaveBeenCalledBefore(append)
   })
 
