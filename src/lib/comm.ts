@@ -39,21 +39,19 @@ export function strToUtf8 (str: string): Uint8Array {
  */
 export async function uint8ToStr (buf: Uint8Array, encoding: string = 'binary'): Promise<string> {
   if (typeof Buffer === 'function') {
-    return Buffer.from(buf).toString(encoding as BufferEncoding)
+    return Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength).toString(encoding as BufferEncoding)
   }
-  return await new Promise<string>((resolve) => {
-    const reader = new FileReader()
-    reader.onloadend = () => resolve(reader.result as string)
-    // Create a new ArrayBuffer copy to avoid SharedArrayBuffer issues
-    const arrayBuffer = new ArrayBuffer(buf.byteLength)
-    new Uint8Array(arrayBuffer).set(buf)
-    const blob = new Blob([arrayBuffer])
-    if (encoding === 'binary') {
-      reader.readAsBinaryString(blob)
-    } else {
-      reader.readAsText(blob, encoding)
-    }
-  })
+  if (encoding !== 'binary') return new TextDecoder(encoding, { ignoreBOM: true }).decode(buf)
+  return binaryString(buf)
+}
+
+// Limit the argument count even for multi-megabyte protocol lines.
+function binaryString (bytes: Uint8Array): string {
+  let result = ''
+  for (let offset = 0; offset < bytes.length; offset += 0x4000) {
+    result += String.fromCharCode(...bytes.subarray(offset, offset + 0x4000))
+  }
+  return result
 }
 
 /**
@@ -81,9 +79,11 @@ let _nodeZlib: typeof import('zlib') | null | undefined
 function getNodeZlib (): typeof import('zlib') | null {
   if (_nodeZlib === undefined) {
     try {
-      // Use dynamic require for Node.js environment
+      // Recent Node versions expose built-ins to both ESM and CommonJS.
       // eslint-disable-next-line @typescript-eslint/no-var-requires
-      _nodeZlib = require('zlib')
+      _nodeZlib = typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function'
+        ? process.getBuiltinModule('zlib')
+        : require('zlib')
     } catch {
       _nodeZlib = null
     }
@@ -98,14 +98,9 @@ function getNodeZlib (): typeof import('zlib') | null {
  */
 function uint8ToBase64 (buffer: Uint8Array): string {
   if (_hasBuffer) {
-    return Buffer.from(buffer).toString('base64')
+    return Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength).toString('base64')
   }
-  // Browser: use btoa with binary string
-  let binary = ''
-  for (let i = 0; i < buffer.length; i++) {
-    binary += String.fromCharCode(buffer[i])
-  }
-  return btoa(binary)
+  return btoa(binaryString(buffer))
 }
 
 /**
@@ -138,10 +133,7 @@ function deflate (data: string | Uint8Array): Uint8Array {
   // Try Node.js native zlib first
   const zlib = getNodeZlib()
   if (zlib != null) {
-    // Use deflateSync (zlib format) to match pako's default behavior
-    const result = zlib.deflateSync(input)
-    // Convert Buffer to Uint8Array for consistency
-    return new Uint8Array(result)
+    return zlib.deflateSync(input)
   }
 
   // Fall back to pako for browser
@@ -158,9 +150,9 @@ function inflate (data: Uint8Array): Uint8Array {
   // Try Node.js native zlib first
   const zlib = getNodeZlib()
   if (zlib != null) {
-    // Use inflateSync (zlib format) to match pako's default behavior
     const result = zlib.inflateSync(data)
-    // Convert Buffer to Uint8Array for consistency
+    if (result.byteLength === result.buffer.byteLength) return new Uint8Array(result.buffer)
+    // Public callers may consume the whole backing buffer.
     return new Uint8Array(result)
   }
 
@@ -276,6 +268,8 @@ export class TrzszError extends Error {
  */
 export interface TrzszFile {
   closeFile: () => void | Promise<void>
+  /** Release unfinished work without publishing it, e.g. remove a staging file. */
+  abortFile?: () => void | Promise<void>
 }
 
 /**
@@ -298,7 +292,10 @@ export interface TrzszFileWriter extends TrzszFile {
   getLocalName: () => string
   isDir: () => boolean
   writeFile: (buf: Uint8Array) => Promise<void>
-  setMtime?: (mtime: number) => void
+  /** Set the timestamp on the final path after closeFile has committed it. */
+  setMtime?: (mtime: number) => unknown
+  /** Use this hook instead of setMtime when the timestamp requires an open handle. */
+  setMtimeBeforeClose?: (mtime: number) => unknown
   deleteFile: () => Promise<string>
 }
 
@@ -398,21 +395,13 @@ export function isVT100End (c: number): boolean {
  * @return {string | ArrayBuffer | Uint8Array | Blob} The stripped output.
  */
 export function stripServerOutput (output: string | ArrayBuffer | Uint8Array | Blob): string | ArrayBuffer | Uint8Array | Blob {
-  let uint8: Uint8Array
-  if (typeof output === 'string') {
-    uint8 = strToUint8(output)
-  } else if (output instanceof ArrayBuffer) {
-    uint8 = new Uint8Array(output)
-  } else if (output instanceof Uint8Array) {
-    uint8 = output
-  } else {
-    return output
-  }
-  const buf = new Uint8Array(uint8.length)
+  const input = output instanceof ArrayBuffer ? new Uint8Array(output) : output
+  if (typeof input !== 'string' && !(input instanceof Uint8Array)) return output
+  const buf = typeof input === 'string' ? new Uint16Array(input.length) : new Uint8Array(input.length)
   let skipVT100 = false
   let idx = 0
-  for (let i = 0; i < uint8.length; i++) {
-    const c = uint8[i]
+  for (let i = 0; i < input.length; i++) {
+    const c = typeof input === 'string' ? input.charCodeAt(i) : input[i]
     if (skipVT100) {
       if (isVT100End(c)) {
         skipVT100 = false

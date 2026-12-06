@@ -2,13 +2,11 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import '@xterm/xterm/css/xterm.css'
-import AddonTrzsz from './trzsz/addon.js'
+import AddonTrzsz, { type SelectUploadFiles } from './trzsz/addon.js'
 
 const App: React.FC = () => {
   const terminalRef = useRef<HTMLDivElement | null>(null)
-  const terminal = useRef<Terminal | null>(null)
-  const ws = useRef<WebSocket | null>(null)
-  const trzszAddon = useRef<AddonTrzsz | null>(null)
+  const [uploadPrompt, setUploadPrompt] = useState<{ id: number, select: SelectUploadFiles } | null>(null)
   const [logs, setLogs] = useState<string[]>([])
 
   useEffect(() => {
@@ -21,26 +19,24 @@ const App: React.FC = () => {
         background: '#1e1e1e'
       }
     })
-    terminal.current = term
 
     term.loadAddon(new WebLinksAddon())
 
     const addon = new AddonTrzsz()
-    trzszAddon.current = addon
+    let requestId = 0
 
     // Set up log callback to display logs in the bottom div
     addon.setOnLog((message) => {
       const timestamp = new Date().toLocaleTimeString()
-      setLogs(prev => [...prev, `[${timestamp}] ${message}`])
+      setLogs(prev => [...prev.slice(-199), `[${timestamp}] ${message}`])
     })
 
-    term.loadAddon(addon as any)
+    term.loadAddon(addon)
 
     term.open(terminalRef.current)
 
     // Connect to WebSocket server
-    const websocket = new WebSocket('ws://localhost:8081/terminal')
-    ws.current = websocket
+    const websocket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/terminal`)
 
     websocket.binaryType = 'arraybuffer'
 
@@ -55,6 +51,8 @@ const App: React.FC = () => {
     }
 
     websocket.onclose = (event) => {
+      setUploadPrompt(null)
+      addon.dispose()
       console.log('WebSocket closed:', event.code, event.reason)
       term.writeln(`\r\nConnection closed: ${event.code} ${event.reason}`)
     }
@@ -64,70 +62,39 @@ const App: React.FC = () => {
       term.writeln('\r\nWebSocket error occurred')
     }
 
-    term.onData((data) => {
-      if (websocket.readyState === WebSocket.OPEN) {
-        websocket.send(data)
-      }
-    })
+    term.onData(data => addon.sendInput(data))
 
     addon.trzszAttach({
       socket: websocket,
       term,
-      onDetect: (type) => {
-        console.log('[App] onDetect called with type:', type)
-        if (type === 'send') {
-          console.log('[App] Calling handleSendFile')
-          handleSendFile(addon)
-        }
-      }
+      onUploadPrompt: select => setUploadPrompt(select == null ? null : { id: ++requestId, select })
     })
 
     return () => {
+      websocket.onclose = null
+      websocket.onmessage = null
       websocket.close()
       term.dispose()
     }
   }, [])
 
-  const handleSendFile = async (addon: AddonTrzsz) => {
-    console.log('[App] handleSendFile called')
-    try {
-      // Always use hidden input for file selection
-      // Note: showOpenFilePicker requires user gesture, but onDetect is triggered
-      // by WebSocket message, not user action, so we use the fallback method
-      console.log('[App] Creating file input element')
-      const input = document.createElement('input')
-      input.type = 'file'
-      input.multiple = true
-      input.style.display = 'none'
-      input.onchange = (e) => {
-        console.log('[App] File input onchange triggered')
-        const files = (e.target as HTMLInputElement).files
-        if ((files != null) && files.length > 0) {
-          console.log('[App] Files selected:', files.length)
-          addon.sendFiles(Array.from(files))
-        }
-      }
-      document.body.appendChild(input)
-      console.log('[App] Input appended to body, about to click')
-      // Use setTimeout to ensure the input is in the DOM before clicking
-      setTimeout(() => {
-        console.log('[App] Calling input.click()')
-        input.click()
-        // Remove after a delay to allow the file dialog to open
-        setTimeout(() => {
-          console.log('[App] Removing input from DOM')
-          document.body.removeChild(input)
-        }, 100)
-      }, 0)
-    } catch (e) {
-      console.error('[App] File selection failed', e)
-      terminal.current?.writeln('\r\nFile selection cancelled or failed.')
-    }
-  }
-
   return (
     <div style={{ width: '100vw', height: '100vh', backgroundColor: '#1e1e1e', display: 'flex', flexDirection: 'column' }}>
       <div ref={terminalRef} style={{ flex: 1, minHeight: 0 }} />
+      {uploadPrompt != null && (
+        <div key={uploadPrompt.id} style={{ padding: '8px', color: '#ccc' }}>
+          <label>
+            Upload files
+            <input
+              type='file'
+              multiple
+              onChange={event => uploadPrompt.select(Array.from(event.currentTarget.files ?? []))}
+              ref={input => { if (input != null) input.oncancel = () => uploadPrompt.select([]) }}
+            />
+          </label>
+          <button type='button' onClick={() => uploadPrompt.select([])}>Cancel upload</button>
+        </div>
+      )}
       <div
         style={{
           height: '200px',

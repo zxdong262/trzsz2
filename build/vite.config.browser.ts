@@ -1,20 +1,21 @@
 /**
- * Vite configuration for Browser build (IIFE format)
+ * Vite configuration for browser modules and classic scripts
  * Output: dist/browser/
  */
 
 import { defineConfig } from 'vite'
 import { resolve } from 'path'
+import { declarations } from './declarations'
 
 export default defineConfig({
-  plugins: [],
+  plugins: [declarations()],
 
   build: {
     lib: {
       entry: resolve(__dirname, '../src/lib/index.ts'),
       name: 'Trzsz2',
-      formats: ['iife'],
-      fileName: () => 'trzsz2.js'
+      formats: ['es', 'iife'],
+      fileName: format => format === 'es' ? 'trzsz2.mjs' : 'trzsz2.js'
     },
     outDir: resolve(__dirname, '../dist/browser'),
     emptyOutDir: true,
@@ -22,7 +23,6 @@ export default defineConfig({
     minify: false,
     rollupOptions: {
       output: {
-        format: 'iife',
         name: 'Trzsz2',
         exports: 'named'
       }

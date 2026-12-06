@@ -1,6 +1,6 @@
 {
   "name": "trzsz2",
-  "version": "1.3.2",
+  "version": "2.0.0",
   "description": "A pure JavaScript/TypeScript implementation of trzsz protocol - file transfer similar to zmodem but more simple and efficient",
   "scripts": {
     "build": "node build/build-vite.mjs",
@@ -12,6 +12,12 @@
     "test:watch": "vitest",
     "test:upload": "node test/integration/trzsz-upload.test.mjs",
     "test:download": "node test/integration/trzsz-download.test.mjs",
+    "pretest:upload": "npm run build:esm",
+    "pretest:download": "npm run build:esm",
+    "test:integration": "npm run build:esm && node --test test/integration/*.test.mjs",
+    "bench": "npm run build:esm && node test/bench/codecs.mjs",
+    "test:types": "tsc --noEmit --strict --target ES2020 --module Node16 test/package/import.mts test/package/require.cts",
+    "typecheck": "tsc --noEmit -p tsconfig.eslint.json",
     "lint": "ts-standard --project tsconfig.eslint.json",
     "fix": "ts-standard --fix --project tsconfig.eslint.json",
     "start": "npm run dev:web",
@@ -47,18 +53,26 @@
         "default": "./dist/esm/index.js"
       },
       "require": {
-        "types": "./dist/esm/index.d.ts",
+        "types": "./dist/cjs-full/index.d.ts",
         "default": "./dist/cjs-full/index.cjs"
       }
     },
     "./browser": {
+      "import": {
+        "types": "./dist/browser/index.d.ts",
+        "default": "./dist/browser/trzsz2.mjs"
+      },
+      "require": {
+        "types": "./dist/cjs-full/index.d.ts",
+        "default": "./dist/cjs-full/index.cjs"
+      },
       "default": "./dist/browser/trzsz2.js"
     }
   },
   "main": "./dist/cjs-full/index.cjs",
   "module": "./dist/esm/index.js",
   "types": "./dist/esm/index.d.ts",
-  "browser": "./dist/browser/trzsz2.js",
+  "browser": "./dist/browser/trzsz2.mjs",
   "files": [
     "dist",
     "README.md",
@@ -95,7 +109,7 @@
     "typescript": "^5.3.0",
     "vite": "^7.0.0",
     "vite-plugin-dts": "^4.5.4",
-    "vitest": "^1.0.0"
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=16.0.0"

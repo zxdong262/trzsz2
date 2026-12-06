@@ -6,7 +6,7 @@
  * Pure protocol implementation without fs/browser dependencies.
  */
 
-import type { ProgressCallback } from './comm'
+import type { ProgressCallback } from './comm.js'
 
 /**
  * Get the display length of a string (Chinese characters count as 2).
@@ -175,6 +175,7 @@ export class TextProgressBar implements ProgressCallback {
   public onName (name: string): void {
     this.fileName = name
     this.fileIdx += 1
+    this.lastUpdateTime = 0
     this.startTime = Date.now()
     this.timeArray[0] = this.startTime
     this.stepArray[0] = 0

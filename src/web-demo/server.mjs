@@ -7,11 +7,24 @@ import cors from 'cors'
 import { getSshConnectOptions } from '../../test/integration/common.mjs'
 
 const app = express()
-expressWs(app)
+// This demo opens an SSH shell with the developer's configured credentials.
+function localOrigin (origin) {
+  if (origin === undefined) return true
+  try {
+    const url = new URL(origin)
+    return ['http:', 'https:'].includes(url.protocol) &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  } catch {
+    return false
+  }
+}
+expressWs(app, undefined, {
+  wsOptions: { verifyClient: ({ origin }) => localOrigin(origin) }
+})
 
-// Enable CORS for all routes
+// Allow the local development frontend to send logs.
 app.use(cors({
-  origin: '*',
+  origin: (origin, callback) => callback(null, localOrigin(origin)),
   methods: ['GET', 'POST', 'OPTIONS'],
   allowedHeaders: ['Content-Type']
 }))
@@ -114,6 +127,21 @@ app.ws('/terminal', (ws, req) => {
   logToServer(`WebSocket connection established from: ${clientIp}`)
 
   const ssh = new Client()
+  let shell
+  const pending = []
+  let pendingBytes = 0
+  ws.on('message', data => {
+    if (shell) {
+      shell.write(data)
+      return
+    }
+    pendingBytes += Buffer.byteLength(data)
+    if (pendingBytes > 65536) {
+      ws.close(1009, 'SSH shell is still starting')
+      return
+    }
+    pending.push(data)
+  })
 
   ssh.on('ready', () => {
     logToServer('SSH connection ready')
@@ -132,20 +160,9 @@ app.ws('/terminal', (ws, req) => {
 
       logToServer('SSH shell opened')
 
-      ws.on('message', (data) => {
-        const msgStr = data.toString()
-        try {
-          const parsed = JSON.parse(msgStr)
-          if (parsed.type === 'log') {
-            // Log client messages to web log file
-            const level = parsed.level || 'INFO'
-            logToWeb(parsed.message, level)
-            return
-          }
-        } catch {}
-        // Send all other data as binary to SSH stream
-        stream.write(data)
-      })
+      shell = stream
+      for (const data of pending) stream.write(data)
+      pending.length = 0
 
       stream.on('data', (data) => {
         ws.send(data)
@@ -181,7 +198,7 @@ app.ws('/terminal', (ws, req) => {
   })
 })
 
-app.listen(8081, () => {
+app.listen(8081, '127.0.0.1', () => {
   logToServer('Server running on port 8081')
   logToServer(`Server log file: ${SERVER_LOG_FILE}`)
   logToServer(`Web log file: ${WEB_LOG_FILE}`)

@@ -20,12 +20,25 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - run: npm run test:types
       - name: Verify published entry points
         run: |
+          node test/package/browser.mjs
           node --input-type=module -e "import { TrzszTransfer } from 'trzsz2'; if (!TrzszTransfer) process.exit(1)"
           node -e "require('trzsz2'); require('fs').accessSync(require('./package.json').types)"
+      - name: Verify uploads and downloads against trz and tsz
+        env:
+          TEST_HOST: 127.0.0.1
+          TEST_PORT: '24455'
+          TEST_USER: zxd
+          TEST_PASS: zxd
+        run: |
+          docker compose -f test/integration/docker-compose.yml up --build --wait --wait-timeout 90
+          node --test test/integration/*.test.mjs
       - uses: actions/upload-artifact@v4
         if: github.ref == 'refs/heads/main'
         with:

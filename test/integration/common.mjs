@@ -2,6 +2,7 @@ import dotenv from 'dotenv'
 import fs from 'fs'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { promisify } from 'node:util'
 
 // Load environment variables from .env file
 dotenv.config()
@@ -43,16 +44,15 @@ export async function verifyTransferredFile (conn, localPath, remoteName, size) 
     conn.sftp((err, client) => err ? reject(err) : resolve(client))
   })
   try {
-    const remoteHash = createHash('sha256')
-    let remoteSize = 0
-    for await (const chunk of sftp.createReadStream(remoteName)) {
-      remoteHash.update(chunk)
-      remoteSize += chunk.length
-    }
-    const local = await fs.promises.readFile(localPath)
+    // SFTP readFile waits for the remote CLOSE acknowledgement before resolving.
+    const [remote, local] = await Promise.all([
+      promisify(sftp.readFile.bind(sftp))(remoteName),
+      fs.promises.readFile(localPath)
+    ])
     assert.equal(local.length, size, localPath)
-    assert.equal(remoteSize, size, remoteName)
-    assert.equal(remoteHash.digest('hex'), createHash('sha256').update(local).digest('hex'), remoteName)
+    assert.equal(remote.length, size, remoteName)
+    assert.equal(createHash('sha256').update(remote).digest('hex'),
+      createHash('sha256').update(local).digest('hex'), remoteName)
     console.log('[TEST] Verified size and SHA-256:', remoteName)
   } finally {
     sftp.end()

@@ -40,17 +40,27 @@ npm run build:browser  # 浏览器包
 # 运行单元测试
 npm test
 
-# 运行集成测试（需要 Docker）
-npm run test:upload
-npm run test:download
+# 启动 SSH 测试环境，使用新构建的软件包验证上传和下载
+docker compose -f test/integration/docker-compose.yml up -d --build --wait
+TEST_HOST=127.0.0.1 TEST_PORT=24455 TEST_USER=zxd TEST_PASS=zxd TEST_KEY_PATH= npm run test:integration
+docker compose -f test/integration/docker-compose.yml down
+
+# 用固定的 4 MiB 数据测量编解码吞吐量
+npm run bench
 
 # 监视模式
 npm run test:watch
 ```
 
+SSH 测试会通过 SFTP 校验每个文件的大小和 SHA-256，并在两端保留使用唯一名称的测试文件。设置 `TEST_FILE_MIB=32` 可测量较大文件的传输速度。
+
+自定义文件写入器的 `setMtime` 会在 `closeFile` 完成后执行，此时可以通过最终路径设置修改时间。需要使用打开的文件描述符时，可改为实现 `setMtimeBeforeClose`。接收方会等待回调完成后再确认时间戳。
+
+如果 `closeFile` 会将临时下载文件移至最终路径，请实现 `abortFile`，在失败时关闭并删除临时文件。接收方会先校验文件内容，再调用发布操作。传输结束时使用 `await transfer.cleanup()` 等待尚未完成的文件释放资源。
+
 ## Web 示例
 
-项目包含一个位于 `src/web` 的网页示例，演示了在浏览器中使用 xterm.js 的用法。
+项目包含一个位于 `src/web-demo` 的网页示例，演示了在浏览器中使用 xterm.js 的用法。
 
 ```bash
 # 启动服务器（用于 SSH 连接的后端）

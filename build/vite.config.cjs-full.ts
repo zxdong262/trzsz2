@@ -5,9 +5,18 @@
 
 import { defineConfig } from 'vite'
 import { resolve } from 'path'
+import { declarations } from './declarations'
 
 export default defineConfig({
-  plugins: [],
+  plugins: [
+    declarations(),
+    {
+      name: 'commonjs-package-scope',
+      generateBundle () {
+        this.emitFile({ type: 'asset', fileName: 'package.json', source: '{"type":"commonjs"}\n' })
+      }
+    }
+  ],
 
   build: {
     lib: {
@@ -20,7 +29,6 @@ export default defineConfig({
     sourcemap: true,
     minify: false,
     rollupOptions: {
-      external: ['pako', 'ts-md5'],
       output: {
         format: 'cjs',
         exports: 'named'

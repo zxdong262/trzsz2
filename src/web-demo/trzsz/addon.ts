@@ -1,11 +1,14 @@
-import { Terminal, IDisposable } from '@xterm/xterm'
+import type { Terminal } from '@xterm/xterm'
 import {
   TrzszTransfer,
+  TrzszBuffer,
   TrzszError,
+  checkDuplicateNames,
   type TrzszFileReader,
   type TrzszFileWriter,
+  type OpenSaveFile,
   type ProgressCallback
-} from 'trzsz2'
+} from '../../lib/index'
 
 /**
  * File reader implementation for browser File objects
@@ -73,7 +76,7 @@ class BrowserFileReader implements TrzszFileReader {
 class BrowserFileWriter implements TrzszFileWriter {
   private readonly fileName: string
   private readonly localName: string
-  private chunks: Uint8Array[] = []
+  private chunks: ArrayBuffer[] = []
   private closed: boolean = false
 
   constructor (fileName: string) {
@@ -95,7 +98,7 @@ class BrowserFileWriter implements TrzszFileWriter {
 
   async writeFile (buf: Uint8Array): Promise<void> {
     if (this.closed) return
-    this.chunks.push(new Uint8Array(buf))
+    this.chunks.push(new Uint8Array(buf).buffer)
   }
 
   setMtime (_mtime: number): void {
@@ -111,41 +114,22 @@ class BrowserFileWriter implements TrzszFileWriter {
   closeFile (): void {
     if (this.closed) return
     this.closed = true
-
-    // Save the file using blob download
-    try {
-      // Convert Uint8Array chunks to ArrayBuffer for Blob compatibility
-      const blobParts: ArrayBuffer[] = this.chunks.map(chunk => {
-        const buffer = new ArrayBuffer(chunk.length)
-        new Uint8Array(buffer).set(chunk)
-        return buffer
-      })
-      const blob = new Blob(blobParts, { type: 'application/octet-stream' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = this.fileName
-      a.style.display = 'none'
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      URL.revokeObjectURL(url)
-    } catch (e) {
-      console.error('Failed to save file:', e)
-    }
   }
-}
 
-/**
- * Open save file implementation for browser
- */
-const openSaveFile = async (
-  _saveParam: any,
-  fileName: string,
-  _directory: boolean,
-  _overwrite: boolean
-): Promise<TrzszFileWriter> => {
-  return new BrowserFileWriter(fileName)
+  save (): void {
+    // Publish the download after the peer checksum has been verified.
+    const blob = new Blob(this.chunks, { type: 'application/octet-stream' })
+    this.chunks = []
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = this.fileName
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    URL.revokeObjectURL(url)
+  }
 }
 
 /**
@@ -156,25 +140,22 @@ class TerminalProgress implements ProgressCallback {
   private readonly onLog: ((message: string) => void) | null
   private fileName: string = ''
   private fileSize: number = 0
-  private fileNum: number = 0
-  private currentStep: number = 0
   private startTime: number = 0
   private lastStep: number = 0
   private lastTime: number = 0
 
-  constructor (term: Terminal, onLog: ((message: string) => void) | null = null) {
+  constructor (term: Terminal, onLog: ((message: string) => void) | null, private readonly saveFile: () => void) {
     this.term = term
     this.onLog = onLog
   }
 
   private logToDiv (message: string): void {
-    if (this.onLog) {
+    if (this.onLog != null) {
       this.onLog(message)
     }
   }
 
   onNum (num: number): void {
-    this.fileNum = num
     const msg = `Receiving ${num} file(s)...`
     this.term.writeln(`\r\n${msg}`)
     this.logToDiv(msg)
@@ -192,7 +173,6 @@ class TerminalProgress implements ProgressCallback {
 
   onSize (size: number): void {
     this.fileSize = size
-    this.currentStep = 0
     const sizeStr = this.formatSize(size)
     const msg = `Size: ${sizeStr}`
     this.term.writeln(msg)
@@ -200,7 +180,6 @@ class TerminalProgress implements ProgressCallback {
   }
 
   onStep (step: number): void {
-    this.currentStep = step
     const percent = this.fileSize > 0 ? Math.round((step / this.fileSize) * 100) : 0
 
     // Calculate speed
@@ -224,6 +203,7 @@ class TerminalProgress implements ProgressCallback {
   }
 
   onDone (): void {
+    this.saveFile()
     const msg = `File "${this.fileName}" saved successfully.`
     this.term.writeln(`\r\n${msg}`)
     this.logToDiv(msg)
@@ -237,19 +217,27 @@ class TerminalProgress implements ProgressCallback {
   }
 }
 
+const marker = '::TRZSZ:TRANSFER:'
+// Peers can include a numeric session ID and tunnel port after the version.
+const banner = /::TRZSZ:TRANSFER:([SRD]):\d+\.\d+\.\d+(?::(\d+)(?::\d+)?)?\r*\n$/
+
+export type SelectUploadFiles = (files: File[]) => void
+type UploadPrompt = (select: SelectUploadFiles | null) => void
+
 export default class AddonTrzsz {
-  private _disposables: IDisposable[] = []
+  private readonly decoder = new TextDecoder()
+  private readonly encoder = new TextEncoder()
+  private bannerTail = ''
+  private visibleTailLength = 0
+  private bannerTimer?: ReturnType<typeof setTimeout>
   private socket: WebSocket | null = null
   private term: Terminal | null = null
   private transfer: TrzszTransfer | null = null
-  private onDetect: ((type: 'receive' | 'send') => void) | null = null
+  private onUploadPrompt?: UploadPrompt
+  private pickerBuffer?: TrzszBuffer
   private onLog: ((message: string) => void) | null = null
-  private isTransferring: boolean = false
-  private pendingFiles: File[] = []
-  private pendingTransferData: string = ''
-
-  // Debug mode
-  readonly DEBUG = true
+  private awaitingFiles = false
+  private remoteIsWindows = false
 
   constructor () {
     this.log('Trzsz addon initialized')
@@ -258,41 +246,25 @@ export default class AddonTrzsz {
   private log (...args: any[]): void {
     const message = args.map(arg => typeof arg === 'object' ? JSON.stringify(arg) : String(arg)).join(' ')
     console.log('[Trzsz]', message)
-    if (this.onLog) {
+    if (this.onLog != null) {
       this.onLog(message)
-    }
-  }
-
-  private debug (...args: any[]): void {
-    if (this.DEBUG) {
-      const message = args.map(arg => typeof arg === 'object' ? JSON.stringify(arg) : String(arg)).join(' ')
-      console.log('[Trzsz Debug]', message)
-      if (this.onLog) {
-        this.onLog('[Debug] ' + message)
-      }
     }
   }
 
   private error (...args: any[]): void {
     const message = args.map(arg => typeof arg === 'object' ? JSON.stringify(arg) : String(arg)).join(' ')
     console.error('[Trzsz Error]', message)
-    if (this.onLog) {
+    if (this.onLog != null) {
       this.onLog('[Error] ' + message)
     }
   }
 
   private termLog (message: string, writeToTerm: boolean = true): void {
-    if (this.onLog) {
+    if (this.onLog != null) {
       this.onLog(message)
     }
-    if (writeToTerm && this.term) {
+    if (writeToTerm && this.term != null) {
       this.term.writeln(message)
-    }
-  }
-
-  private termWrite (message: string): void {
-    if (this.term) {
-      this.term.write(message)
     }
   }
 
@@ -305,213 +277,261 @@ export default class AddonTrzsz {
   }
 
   dispose (): void {
-    this.transfer?.cleanup()
+    void this.transfer?.stopTransferring()
+    void this.transfer?.cleanup()
+    this.pickerBuffer?.stopBuffer()
+    this.pickerBuffer = undefined
     this.transfer = null
-    this._disposables.forEach(d => d.dispose())
-    this._disposables = []
+    clearTimeout(this.bannerTimer)
+    const tail = this.bannerTail.slice(this.visibleTailLength) + this.decoder.decode()
+    if (tail.length > 0) this.term?.write(tail)
+    this.awaitingFiles = false
+    this.bannerTail = ''
+    this.visibleTailLength = 0
+    this.onUploadPrompt = undefined
+    this.socket = null
+    this.term = null
+    this.onLog = null
   }
 
   /**
    * Attach trzsz to WebSocket and terminal
    */
-  trzszAttach (ctx: { socket: WebSocket, term: Terminal, onDetect?: (type: 'receive' | 'send') => void }): void {
+  trzszAttach (ctx: { socket: WebSocket, term: Terminal, onUploadPrompt?: UploadPrompt }): void {
     this.socket = ctx.socket
     this.term = ctx.term
     this.socket.binaryType = 'arraybuffer'
-    if (ctx.onDetect != null) this.onDetect = ctx.onDetect
+    this.onUploadPrompt = ctx.onUploadPrompt
     this.log('trzszAttach called')
+  }
+
+  sendInput (data: string): void {
+    if (this.socket?.readyState !== WebSocket.OPEN) return
+    if (this.transfer == null) this.socket.send(data)
+    else if (data === '\x03') {
+      if (this.awaitingFiles) void this.sendFiles([])
+      else void this.transfer.stopTransferring()
+    }
   }
 
   /**
    * Consume incoming data from WebSocket
    */
-  consume (data: ArrayBuffer | string): void {
-    this.debug('consume called, type:', typeof data, 'isArrayBuffer:', data instanceof ArrayBuffer)
-    if (typeof data === 'string') {
-      this.handleTextData(data)
-    } else {
-      this.handleBinaryData(new Uint8Array(data))
-    }
-  }
-
-  /**
-   * Handle text data - detect trzsz protocol
-   */
-  private handleTextData (data: string): void {
-    this.debug('handleTextData called, length:', data.length, 'preview:', data.substring(0, 100))
-
-    // Check for trzsz protocol detection
-    // trzsz sends "#ACT:" or similar protocol markers
-    if (this.isTransferring && this.transfer) {
-      // During transfer, feed data to transfer handler
-      this.transfer.addReceivedData(data)
+  consume (data: ArrayBuffer | Uint8Array | string): void {
+    // WebSocket text frames are UTF-8, including shell output following the final frame.
+    const input = typeof data === 'string'
+      ? this.encoder.encode(data)
+      : ArrayBuffer.isView(data) ? data : new Uint8Array(data)
+    if (this.pickerBuffer != null) {
+      this.pickerBuffer.addBuffer(input)
       return
     }
+    if (this.transfer != null) {
+      this.transfer.addReceivedData(input)
+      return
+    }
+    if (this.socket == null || this.term == null) return
 
-    // Detect trzsz transfer header: ::TRZSZ:TRANSFER:
-    // R = server ready to receive (upload with trz)
-    // S = server ready to send (download with tsz)
-    const trzszIndex = data.indexOf('::TRZSZ:TRANSFER:')
-    if (trzszIndex !== -1) {
-      const afterHeader = data.substring(trzszIndex + 17)
-      const direction = afterHeader.charAt(0)
-      this.log('Detected ::TRZSZ:TRANSFER: direction:', direction)
+    // Decode terminal text only through the banner newline. Any bytes after it
+    // belong to the transfer and may already contain a binary payload.
+    let offset = 0
+    while (offset < input.length) {
+      const newline = input.indexOf(10, offset)
+      const end = newline < 0 ? input.length : newline + 1
+      const line = this.decoder.decode(input.subarray(offset, end), { stream: true })
+      const direction = this.consumeTerminalText(line)
+      offset = end
+      if (direction === undefined) continue
 
-      if (direction === 'R') {
-        // Server is ready to receive files (upload with trz)
-        this.log('Server ready to receive - triggering file selection')
-        this.log('onDetect callback exists:', !(this.onDetect == null))
-        this.pendingTransferData = data
-        if (this.onDetect != null) {
-          this.onDetect('send')
-        } else {
-          this.error('onDetect callback is not set!')
-        }
-        return
+      const socket = this.socket
+      const transfer = new TrzszTransfer(data => {
+        if (this.transfer === transfer && socket.readyState === WebSocket.OPEN) socket.send(data)
+      })
+      this.transfer = transfer
+      if (direction === 'R' && this.onUploadPrompt != null) {
+        this.awaitingFiles = true
+        const buffer = new TrzszBuffer()
+        this.pickerBuffer = buffer
+        if (end < input.length) buffer.addBuffer(input.subarray(end))
+        void this.watchUploadPrompt(transfer, buffer, this.remoteIsWindows)
+        this.onUploadPrompt(files => {
+          if (this.transfer === transfer) void this.sendFiles(files)
+        })
       } else if (direction === 'S') {
-        // Server is ready to send files (download with tsz)
-        this.log('Server ready to send - starting download')
-        this.startReceiveTransfer(data)
-        return
-      }
-    }
-
-    // Also check for #ACT: (protocol messages)
-    if (data.includes('#ACT:')) {
-      this.log('Trzsz protocol detected (receive mode)')
-      this.startReceiveTransfer(data)
-      return
-    }
-
-    if (data.includes('#CFG:')) {
-      this.log('Trzsz protocol detected (send mode)')
-      this.pendingTransferData = data
-      if (this.onDetect != null) {
-        this.onDetect('send')
+        if (end < input.length) transfer.addReceivedData(input.subarray(end))
+        void this.startReceiveTransfer(transfer, this.term)
+      } else {
+        this.awaitingFiles = true
+        if (direction === 'D') this.termLog('Directory uploads are unavailable in this demo.')
+        void this.sendFiles([])
       }
       return
     }
-
-    // Normal terminal output
-    this.term?.write(data)
   }
 
-  /**
-   * Handle binary data
-   */
-  private handleBinaryData (data: Uint8Array): void {
-    if (this.isTransferring && this.transfer) {
-      this.transfer.addReceivedData(data)
-      return
+  private async watchUploadPrompt (transfer: TrzszTransfer, buffer: TrzszBuffer, windows: boolean): Promise<void> {
+    try {
+      while (this.pickerBuffer === buffer) {
+        const line = windows ? await buffer.readLineOnWindows() : await buffer.readLine()
+        if (this.pickerBuffer !== buffer) return
+        if (this.awaitingFiles) {
+          const end = /#(fail|FAIL|EXIT):([A-Za-z0-9+/=]*)\r?$/.exec(line)
+          if (end != null) throw new TrzszError(end[2], end[1], true)
+        }
+        // Preserve early CFG and other replies. If selection occurs mid-line,
+        // finish that line here, then hand its unread suffix to the upload.
+        transfer.addReceivedData(line + (windows ? '!' : '\n'))
+        if (!this.awaitingFiles) {
+          this.pickerBuffer = undefined
+          for (const frame of buffer.takeRemainingInput()) transfer.addReceivedData(frame)
+          return
+        }
+      }
+    } catch (error) {
+      if (this.pickerBuffer !== buffer) return
+      this.pickerBuffer = undefined
+      if (!this.awaitingFiles) {
+        await transfer.stopTransferring()
+        return
+      }
+      this.awaitingFiles = false
+      this.onUploadPrompt?.(null)
+      transfer.takeRemainingInput()
+      for (const frame of buffer.takeRemainingInput()) transfer.addReceivedData(frame)
+      try {
+        await this.handleTransferError(transfer, error as Error, 'Upload')
+      } finally {
+        if (this.transfer === transfer) this.transfer = null
+        await transfer.cleanup()
+      }
     }
+  }
 
-    // Check if this might be trzsz binary data
-    const str = new TextDecoder().decode(data)
-
-    // Check for trzsz transfer header
-    if (str.includes('::TRZSZ:TRANSFER:')) {
-      this.handleTextData(str)
-      return
+  private consumeTerminalText (line: string): string | undefined {
+    clearTimeout(this.bannerTimer)
+    const text = this.bannerTail + line
+    const visible = this.visibleTailLength
+    const match = banner.exec(text)
+    if (match != null) {
+      const id = match[2] ?? ''
+      this.remoteIsWindows = id === '1' || (id.length === 13 && id.endsWith('10'))
+      if (match.index > visible) this.term?.write(text.slice(visible, match.index))
+      this.bannerTail = ''
+      this.visibleTailLength = 0
+      return match[1]
     }
-
-    if (str.includes('#ACT:') || str.includes('#CFG:')) {
-      this.handleTextData(str)
-      return
+    let keep = 0
+    if (!text.endsWith('\n')) {
+      const start = text.lastIndexOf(marker)
+      if (start >= 0 && text.length - start <= 128 && /^(?:[SRD](?::[\d.:]*)?)?\r*$/.test(text.slice(start + marker.length))) {
+        keep = text.length - start
+      } else {
+        keep = Math.min(marker.length - 1, text.length)
+        while (keep > 0 && !text.endsWith(marker.slice(0, keep))) keep--
+      }
     }
+    const end = text.length - keep
+    if (end > visible) this.term?.write(text.slice(visible, end))
+    this.bannerTail = text.slice(end)
+    this.visibleTailLength = Math.max(0, visible - end)
+    if (this.visibleTailLength < this.bannerTail.length) {
+      // Show a prompt ending in a possible marker even if no more output arrives.
+      // Keep those characters for detection if the peer finishes a delayed banner.
+      this.bannerTimer = setTimeout(() => {
+        this.term?.write(this.bannerTail.slice(this.visibleTailLength))
+        this.visibleTailLength = this.bannerTail.length
+      }, 50)
+    }
+    return undefined
+  }
 
-    // Normal binary output
-    this.term?.write(data)
+  private async recvFileConfig (transfer: TrzszTransfer): Promise<Record<string, unknown>> {
+    const config = await transfer.recvConfig()
+    if (config.quiet !== true) this.log('Received config:', config)
+    if (config.directory === true) throw new TrzszError('Directory transfers are unavailable in this demo.')
+    return config
+  }
+
+  private async handleTransferError (transfer: TrzszTransfer, error: Error, operation: string): Promise<void> {
+    if (this.transfer !== transfer) return
+    this.error(`${operation} error:`, error.message)
+    const response = transfer.clientError(error)
+    const message = `${operation} error: ${error.message}`
+    if (error instanceof TrzszError && (error.isRemoteFail() || error.isRemoteExit())) {
+      const remaining = transfer.takeRemainingInput()
+      this.transfer = null
+      this.termLog(message)
+      // These bytes can be a shell prompt or the banner for another transfer.
+      for (const frame of remaining) {
+        if (!(frame instanceof Blob)) this.consume(frame)
+      }
+    }
+    await response
+    if (this.transfer === transfer) this.termLog(message)
   }
 
   /**
    * Start receive transfer (download from server)
    */
-  private async startReceiveTransfer (initialData: string): Promise<void> {
-    if ((this.term == null) || (this.socket == null)) return
-
-    this.isTransferring = true
-    this.transfer = new TrzszTransfer((data) => {
-      this.socket?.send(data)
-    })
-
+  private async startReceiveTransfer (transfer: TrzszTransfer, term: Terminal): Promise<void> {
     try {
-      // Add the initial data that triggered the transfer
-      this.transfer.addReceivedData(initialData)
+      await transfer.sendAction(true, this.remoteIsWindows, false)
+      const config = await this.recvFileConfig(transfer)
+      const quiet = config.quiet === true
 
-      // Send action with confirm=true (we want to download files)
-      this.log('Sending action to server...')
-      await this.transfer.sendAction(true, false)
-
-      // Wait for server's config
-      this.log('Waiting for config from server...')
-      const config = await this.transfer.recvConfig()
-      this.log('Received config:', config)
-
-      const progress = new TerminalProgress(this.term, this.onLog)
-      const localNames = await this.transfer.recvFiles(null, openSaveFile, progress)
-
-      this.log('Files received:', localNames)
-      await this.transfer.clientExit('Success')
-
-      this.termLog('Transfer complete.')
-    } catch (e) {
-      this.error('Receive transfer error:', e)
-      if (this.transfer) {
-        await this.transfer.clientError(e as Error)
+      let currentFile: BrowserFileWriter
+      const openSaveFile: OpenSaveFile = async (_param, name) => {
+        currentFile = new BrowserFileWriter(name)
+        return currentFile
       }
-      this.termLog(`Transfer error: ${(e as Error).message}`)
+      // File publication still runs on the verified completion callback in quiet mode.
+      const saveFile = (): void => currentFile.save()
+      const progress: ProgressCallback = quiet
+        ? { onNum () {}, onName () {}, onSize () {}, onStep () {}, onDone: saveFile }
+        : new TerminalProgress(term, this.onLog, saveFile)
+      const localNames = await transfer.recvFiles(null, openSaveFile, progress)
+      await transfer.clientExit('Success')
+
+      if (!quiet) {
+        this.log('Files received:', localNames)
+        this.termLog('Transfer complete.')
+      }
+    } catch (e) {
+      await this.handleTransferError(transfer, e as Error, 'Transfer')
     } finally {
-      this.isTransferring = false
-      this.transfer?.cleanup()
-      this.transfer = null
+      if (this.transfer === transfer) this.transfer = null
+      await transfer.cleanup()
     }
   }
 
   /**
-   * Send files to server (upload)
+   * Respond to an upload request. An empty selection declines the transfer.
    */
   async sendFiles (files: File[]): Promise<void> {
-    if ((this.term == null) || (this.socket == null)) {
-      this.log('Cannot send files: terminal or socket not ready')
-      return
-    }
-
-    if (this.isTransferring) {
-      this.log('Already transferring')
-      return
-    }
-
-    this.pendingFiles = files
-    this.isTransferring = true
-
-    this.transfer = new TrzszTransfer((data) => {
-      this.socket?.send(data)
-    })
+    const transfer = this.transfer
+    if (!this.awaitingFiles || transfer == null) return
+    this.awaitingFiles = false
+    this.onUploadPrompt?.(null)
 
     try {
-      this.termLog(`Sending ${files.length} file(s)...`)
-
-      // Add any pending data that was received before file selection
-      if (this.pendingTransferData) {
-        this.transfer.addReceivedData(this.pendingTransferData)
-        this.pendingTransferData = ''
+      const action = transfer.sendAction(files.length > 0, this.remoteIsWindows, false)
+      // Return to the shell immediately after writing the decline frame.
+      if (files.length === 0) {
+        this.transfer = null
+        this.pickerBuffer?.stopBuffer()
+        this.pickerBuffer = undefined
       }
-
-      // Send action with confirm=true (we want to upload files)
-      this.log('Sending action to server...')
-      await this.transfer.sendAction(true, false)
-
-      // Create file readers
-      const fileReaders: TrzszFileReader[] = files.map((file, idx) => {
-        return new BrowserFileReader(file, idx, [file.name])
-      })
-
-      // Wait for server's config
-      this.log('Waiting for config from server...')
-      const config = await this.transfer.recvConfig()
-      this.log('Received config:', config)
+      await action
+      if (files.length === 0) {
+        this.termLog('Upload cancelled.')
+        return
+      }
+      const fileReaders = files.map((file, idx) => new BrowserFileReader(file, idx))
+      const config = await this.recvFileConfig(transfer)
+      if (config.overwrite === true) checkDuplicateNames(fileReaders)
 
       // Progress callback
+      let currentFileSize = 0
       let sendStartTime = Date.now()
       let sendLastStep = 0
       let sendLastTime = sendStartTime
@@ -530,13 +550,14 @@ export default class AddonTrzsz {
           sendLastTime = sendStartTime
         },
         onSize: (size: number) => {
+          currentFileSize = size
           const sizeStr = this.formatSize(size)
           const msg = `Size: ${sizeStr}`
           this.term?.writeln(msg)
           this.termLog(msg, false)
         },
         onStep: (step: number) => {
-          const totalSize = files.reduce((sum, f) => sum + f.size, 0)
+          const totalSize = currentFileSize
           const percent = totalSize > 0 ? Math.round((step / totalSize) * 100) : 0
 
           // Calculate speed
@@ -565,24 +586,25 @@ export default class AddonTrzsz {
         }
       }
 
-      const remoteNames = await this.transfer.sendFiles(fileReaders, progress)
-      this.log('Files sent:', remoteNames)
+      const quiet = config.quiet === true
+      const remoteNames = await transfer.sendFiles(fileReaders, quiet ? null : progress)
 
       // Send EXIT to signal completion
-      await this.transfer.clientExit('Success')
+      await transfer.clientExit('Success')
 
-      this.termLog('Upload complete.')
-    } catch (e) {
-      this.error('Send transfer error:', e)
-      if (this.transfer) {
-        await this.transfer.clientError(e as Error)
+      if (!quiet) {
+        this.log('Files sent:', remoteNames)
+        this.termLog('Upload complete.')
       }
-      this.termLog(`Upload error: ${(e as Error).message}`)
+    } catch (e) {
+      await this.handleTransferError(transfer, e as Error, 'Upload')
     } finally {
-      this.isTransferring = false
-      this.transfer?.cleanup()
-      this.transfer = null
-      this.pendingFiles = []
+      if (this.transfer === transfer) {
+        this.transfer = null
+        this.pickerBuffer?.stopBuffer()
+        this.pickerBuffer = undefined
+      }
+      await transfer.cleanup()
     }
   }
 
