@@ -873,14 +873,16 @@ export class TrzszTransfer {
       if (length === 0 || length > size - step) {
         throw new TrzszError('Received chunk does not match advertised size')
       }
-      md5.appendByteArray(data)
-      await file.writeFile(data)
+      // The writer may take ownership of its buffer. Keep data for the checksum.
+      await file.writeFile(new Uint8Array(data))
       this.checkActive()
       step += length
       if (progressCallback != null) {
         progressCallback.onStep(step)
       }
       await this.sendInteger('SUCC', length)
+      // The sender can prepare the next chunk while we hash this one.
+      md5.appendByteArray(data)
       const chunkTime = Date.now() - beginTime
       if (chunkTime > this.maxChunkTimeInMilliseconds) {
         this.maxChunkTimeInMilliseconds = chunkTime
