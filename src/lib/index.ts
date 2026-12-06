@@ -7,7 +7,7 @@
  */
 
 // Export version
-export { trzszVersion } from './comm'
+export { trzszVersion } from './comm.js'
 
 // Export types
 export type {
@@ -17,16 +17,16 @@ export type {
   OpenSaveFile,
   ProgressCallback,
   TmuxModeType
-} from './comm'
+} from './comm.js'
 
 // Export interfaces
-export type { TrzszOptions } from './options'
+export type { TrzszOptions } from './options.js'
 
 // Export classes
-export { TrzszError } from './comm'
-export { TrzszBuffer } from './buffer'
-export { TrzszTransfer } from './transfer'
-export { TextProgressBar } from './progress'
+export { TrzszError } from './comm.js'
+export { TrzszBuffer } from './buffer.js'
+export { TrzszTransfer } from './transfer.js'
+export { TextProgressBar } from './progress.js'
 
 // Export utility functions
 export {
@@ -43,10 +43,10 @@ export {
   formatSavedFiles,
   stripTmuxStatusLine,
   TmuxMode
-} from './comm'
+} from './comm.js'
 
 // Export escape functions
-export { getEscapeChars, escapeCharsToCodes, escapeData, unescapeData } from './escape'
+export { getEscapeChars, escapeCharsToCodes, escapeData, unescapeData } from './escape.js'
 
 // Export progress functions
-export { getEllipsisString } from './progress'
+export { getEllipsisString } from './progress.js'

@@ -6,7 +6,9 @@
  * Pure protocol implementation without fs/browser dependencies.
  */
 
-import { strToUint8, uint8ToStr, TrzszError, isVT100End } from './comm'
+import { strToUint8, uint8ToStr, TrzszError, isVT100End } from './comm.js'
+
+type BufferData = string | ArrayBuffer | Uint8Array | Blob
 
 /**
  * Check if a character is a trzsz letter.
@@ -26,8 +28,8 @@ function isTrzszLetter (c: number): boolean {
     // '0' <= c && c <= '9'
     return true
   }
-  if (c === 0x23 || c === 0x3a || c === 0x2b || c === 0x2f || c === 0x3d) {
-    // c == '#' || c == ':' || c == '+' || c == '/' || c == '='
+  if (c === 0x2e || c === 0x2d || c === 0x23 || c === 0x3a || c === 0x2b || c === 0x2f || c === 0x3d) {
+    // Decimal timestamps, frame separators and the base64 alphabet.
     return true
   }
   return false
@@ -37,9 +39,11 @@ function isTrzszLetter (c: number): boolean {
  * TrzszBuffer class for handling buffer operations.
  */
 export class TrzszBuffer {
-  private bufArray: Array<string | ArrayBuffer | Uint8Array | Blob | null> = []
+  private bufArray: Array<BufferData | null> = []
   private resolve: (() => void) | null = null
   private reject: ((err: Error) => void) | null = null
+  private readTail: Promise<void> | null = null
+  private generation = 0
   private bufHead: number = 0
   private bufTail: number = 0
   private nextIdx: number = 0
@@ -55,7 +59,6 @@ export class TrzszBuffer {
     if (this.resolve != null) {
       this.resolve()
       this.resolve = null
-      this.reject = null
     }
   }
 
@@ -63,20 +66,36 @@ export class TrzszBuffer {
    * Stop the buffer and reject any pending operations.
    */
   public stopBuffer (): void {
-    if (this.reject != null) {
-      this.reject(new TrzszError('Stopped'))
-      this.reject = null
-      this.resolve = null
-    }
+    this.generation++
+    this.reject?.(new TrzszError('Stopped'))
+    this.reject = null
+    this.resolve?.()
+    this.resolve = null
+    this.readTail = null
   }
 
   /**
    * Drain all buffers.
    */
   public drainBuffer (): void {
+    this.stopBuffer()
+    this.nextBuf = null
+    this.nextIdx = 0
     this.bufArray = []
     this.bufHead = 0
     this.bufTail = 0
+  }
+
+  /** Return unread input in stream order after the protocol hands the terminal back. */
+  public takeRemainingInput (): BufferData[] {
+    const chunks: BufferData[] = []
+    if (this.nextBuf != null && this.nextIdx < this.nextBuf.length) chunks.push(this.nextBuf.subarray(this.nextIdx))
+    for (let i = this.bufHead; i < this.bufTail; i++) {
+      const chunk = this.bufArray[i]
+      if (chunk != null) chunks.push(chunk)
+    }
+    this.drainBuffer()
+    return chunks
   }
 
   /**
@@ -87,23 +106,49 @@ export class TrzszBuffer {
   private async toUint8Array (buf: string | ArrayBuffer | Uint8Array | Blob): Promise<Uint8Array> {
     if (typeof buf === 'string') {
       return strToUint8(buf)
-    } else if (buf instanceof ArrayBuffer) {
-      return new Uint8Array(buf)
     } else if (buf instanceof Uint8Array) {
       return buf
-    } else if (buf instanceof Blob) {
-      const buffer = await buf.arrayBuffer()
-      return new Uint8Array(buffer)
-    } else {
-      throw new TrzszError('The buffer type is not supported', null, true)
     }
+    // WebSocket frames and typed arrays can originate in a different window or VM.
+    if (ArrayBuffer.isView(buf) && Object.prototype.toString.call(buf) === '[object Uint8Array]') {
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    }
+    const tag = Object.prototype.toString.call(buf)
+    if (tag === '[object ArrayBuffer]') return new Uint8Array(buf as ArrayBuffer)
+    if (tag === '[object Blob]' || tag === '[object File]') return new Uint8Array(await (buf as Blob).arrayBuffer())
+    throw new TrzszError('The buffer type is not supported', null, true)
+  }
+
+  private checkGeneration (generation: number): void {
+    if (generation !== this.generation) throw new TrzszError('Stopped')
+  }
+
+  // A line or binary frame owns the input cursor until its entire read completes.
+  private async queueRead<T> (read: (generation: number) => Promise<T>): Promise<T> {
+    const generation = this.generation
+    const start = async (): Promise<T> => await new Promise<T>((resolve, reject) => {
+      this.checkGeneration(generation)
+      this.reject = reject
+      void read(generation).then(resolve, reject)
+    })
+    const result = this.readTail == null ? start() : this.readTail.then(start)
+    const release = (): void => {
+      if (this.readTail === tail) {
+        this.readTail = null
+        this.reject = null
+      }
+    }
+    const tail = result.then(release, release)
+    this.readTail = tail
+    return await result
   }
 
   /**
    * Get the next buffer.
    * @return The next buffer.
    */
-  private async nextBuffer (): Promise<Uint8Array> {
+  private async nextBuffer (generation: number): Promise<Uint8Array> {
+    this.checkGeneration(generation)
     if ((this.nextBuf != null) && this.nextIdx < this.nextBuf.length) {
       return this.nextBuf.subarray(this.nextIdx)
     }
@@ -112,18 +157,20 @@ export class TrzszBuffer {
         this.bufHead = 0
         this.bufTail = 0
       }
-      await new Promise<void>((resolve, reject) => {
+      await new Promise<void>(resolve => {
         this.resolve = resolve
-        this.reject = reject
       })
     }
+    this.checkGeneration(generation)
     const buf = this.bufArray[this.bufHead]
     this.bufArray[this.bufHead] = null
     this.bufHead++
     if (buf == null) {
       throw new TrzszError('Unexpected null buffer')
     }
-    this.nextBuf = await this.toUint8Array(buf)
+    const next = await this.toUint8Array(buf)
+    this.checkGeneration(generation)
+    this.nextBuf = next
     this.nextIdx = 0
     return this.nextBuf
   }
@@ -161,11 +208,16 @@ export class TrzszBuffer {
    * @return The line.
    */
   public async readLine (): Promise<string> {
+    return await this.queueRead(async generation => await this.readUnixLine(generation))
+  }
+
+  private async readUnixLine (generation: number): Promise<string> {
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
     let buf = new Uint8Array(this.arrBuf) as Uint8Array
     let len = 0
     while (true) {
-      let next = await this.nextBuffer()
+      let next = await this.nextBuffer(generation)
+      this.checkGeneration(generation)
       const newLineIdx = next.indexOf(0x0a) // '\n'
       if (newLineIdx >= 0) {
         this.nextIdx += newLineIdx + 1 // +1 to ignore the '\n'
@@ -177,6 +229,7 @@ export class TrzszBuffer {
         // `ctrl + c` to interrupt
         throw new TrzszError('Interrupted')
       }
+      if (newLineIdx >= 0 && len === 0) return await uint8ToStr(next)
       buf = this.appendBuffer(buf, len, next)
       len += next.length
       if (newLineIdx >= 0) {
@@ -191,22 +244,27 @@ export class TrzszBuffer {
    * @return The binary data.
    */
   public async readBinary (len: number): Promise<Uint8Array> {
-    if (this.arrBuf.byteLength < len) {
-      this.arrBuf = new ArrayBuffer(len)
-    }
-    const buf = new Uint8Array(this.arrBuf, 0, len)
+    return await this.queueRead(async generation => await this.readBytes(generation, len))
+  }
+
+  private async readBytes (generation: number, len: number): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(len) || len < 0) throw new TrzszError('Invalid binary length')
+    let buf = new Uint8Array(0)
     let idx = 0
     while (idx < len) {
-      const left = len - idx
-      let next = await this.nextBuffer()
-      if (next.length > left) {
-        this.nextIdx += left
-        next = next.subarray(0, left)
-      } else {
-        this.nextIdx += next.length
+      const next = await this.nextBuffer(generation)
+      this.checkGeneration(generation)
+      const count = Math.min(next.length, len - idx)
+      this.nextIdx += count
+      // Reserve up to 1 MiB on first input to avoid repeatedly copying normal
+      // fragmented SSH frames. Larger peer-supplied lengths grow on demand.
+      if (idx + count > buf.length) {
+        const grown = new Uint8Array(Math.min(len, Math.max(1024 * 1024, buf.length * 2, idx + count)))
+        grown.set(buf)
+        buf = grown
       }
-      buf.set(next, idx)
-      idx += next.length
+      buf.set(next.subarray(0, count), idx)
+      idx += count
     }
     return buf
   }
@@ -216,6 +274,10 @@ export class TrzszBuffer {
    * @return The line.
    */
   public async readLineOnWindows (): Promise<string> {
+    return await this.queueRead(async generation => await this.readWindowsLine(generation))
+  }
+
+  private async readWindowsLine (generation: number): Promise<string> {
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
     let buf = new Uint8Array(this.arrBuf) as Uint8Array
     let lastByte = 0x1b
@@ -226,7 +288,8 @@ export class TrzszBuffer {
     let preHasCursorHome = false
     let idx = 0
     while (true) {
-      let next = await this.nextBuffer()
+      let next = await this.nextBuffer(generation)
+      this.checkGeneration(generation)
       const newLineIdx = next.indexOf(0x21) // '!'
       if (newLineIdx >= 0) {
         this.nextIdx += newLineIdx + 1 // +1 to ignore the '!'

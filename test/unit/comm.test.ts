@@ -114,11 +114,6 @@ describe('uint8ToStr', () => {
   })
 
   test('should work without Buffer', async () => {
-    // This test requires FileReader API which is not available in Node.js
-    // Skip this test in Node.js environment
-    if (typeof FileReader === 'undefined') {
-      return
-    }
     const originalBuffer = global.Buffer
     // @ts-expect-error
     global.Buffer = undefined
@@ -155,6 +150,11 @@ describe('encodeBuffer and decodeBuffer', () => {
   test('should encode Uint8Array', () => {
     expect(encodeBuffer(strToUint8(''))).toBe('eJwDAAAAAAE=')
     expect(encodeBuffer(strToUint8('1'))).toBe('eJwzBAAAMgAy')
+  })
+
+  test('returns only the decoded bytes in the backing buffer', () => {
+    const bytes = Uint8Array.of(1, 2, 3)
+    expect(new Uint8Array(decodeBuffer(encodeBuffer(bytes)).buffer)).toEqual(bytes)
   })
 
   test('should decode base64 with decompression', () => {
@@ -355,6 +355,11 @@ describe('stripServerOutput', () => {
 
   test('should handle bracketed paste mode', () => {
     expect(stripServerOutput('trz\r\n\u001b[?2004l\r')).toBe('trz')
+  })
+
+  test('preserves decoded Unicode terminal output when stripping colors', () => {
+    const prompt = '用户@主机 🌱'
+    expect(stripServerOutput('\x1b[32m' + prompt + '\x1b[0m\r\n')).toBe(prompt)
   })
 
   test('should not strip short strings without VT100', () => {

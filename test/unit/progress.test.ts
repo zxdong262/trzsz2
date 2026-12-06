@@ -4,7 +4,7 @@
  * @license MIT
  */
 
-import { describe, test, expect, beforeEach } from 'vitest'
+import { describe, test, expect, vi, beforeEach } from 'vitest'
 import { TextProgressBar, getEllipsisString } from '../../src/lib/progress'
 
 describe('getEllipsisString', () => {
@@ -112,7 +112,7 @@ describe('TextProgressBar', () => {
     bar.onName('test.txt')
     bar.onSize(0)
     bar.onDone()
-    // Should not throw and no output for zero size
+    expect(output).toEqual([])
   })
 
   test('should hide and show cursor', () => {
@@ -121,6 +121,19 @@ describe('TextProgressBar', () => {
     expect(output).toContain('\x1b[?25l')
     bar.showCursor()
     expect(output).toContain('\x1b[?25h')
+  })
+
+  test('shows each empty file when both finish within the throttle interval', () => {
+    const bar = new TextProgressBar(writer, 80)
+    bar.onNum(2)
+    for (const name of ['first', 'second']) {
+      bar.onName(name)
+      bar.onSize(0)
+      bar.onStep(0)
+      bar.onDone()
+    }
+    expect(output).toHaveLength(2)
+    expect(output[1]).toContain('(2/2) second')
   })
 
   test('should handle tmux pane columns', () => {
@@ -158,7 +171,10 @@ describe('TextProgressBar', () => {
     vi.advanceTimersByTime(250)
     bar.onStep(512)
 
-    expect(output.length).toBeGreaterThan(0)
+    expect(output).toHaveLength(3)
+    expect(output[0]).toContain('(1/3) file1.txt')
+    expect(output[1]).toContain('(2/3) file2.txt')
+    expect(output[2]).toContain('(3/3) file3.txt')
     vi.useRealTimers()
   })
 

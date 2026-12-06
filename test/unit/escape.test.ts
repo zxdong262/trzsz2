@@ -50,6 +50,14 @@ describe('escapeCharsToCodes', () => {
 })
 
 describe('escapeData and unescapeData', () => {
+  test('preserves byte slices, custom prefixes, unmatched pairs and first-match ordering', () => {
+    const codes = [[0, 254, 1], [0, 254, 2], [1, 255, 1], [2, 254, 1]]
+    const data = Uint8Array.of(255, 0, 1, 3, 255).subarray(1, 4)
+    expect([...escapeData(data, codes)]).toEqual([254, 1, 255, 1, 3])
+    expect([...unescapeData(Uint8Array.of(254, 1, 255, 1, 254, 9, 255), codes)])
+      .toEqual([0, 1, 254, 9, 255])
+  })
+
   test('should escape and unescape data correctly', () => {
     const chars = getEscapeChars(false)
     const codes = escapeCharsToCodes(chars)

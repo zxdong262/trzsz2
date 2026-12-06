@@ -8,10 +8,7 @@ services:
       dockerfile: Dockerfile
     container_name: trzsz-test-server
     ports:
-      - "24455:22"
-    volumes:
-      # Mount downloads directory for file transfer testing
-      - ./downloads:/home/zxd/downloads
+      - "127.0.0.1:24455:22"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "pgrep", "sshd"]

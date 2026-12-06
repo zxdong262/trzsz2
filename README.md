@@ -46,17 +46,27 @@ npm run build:browser  # Browser bundle
 # Run unit tests
 npm test
 
-# Run integration tests (requires Docker)
-npm run test:upload
-npm run test:download
+# Start the SSH fixture and run both directions against the freshly built package
+docker compose -f test/integration/docker-compose.yml up -d --build --wait
+TEST_HOST=127.0.0.1 TEST_PORT=24455 TEST_USER=zxd TEST_PASS=zxd TEST_KEY_PATH= npm run test:integration
+docker compose -f test/integration/docker-compose.yml down
+
+# Measure codec throughput on a deterministic 4 MiB payload
+npm run bench
 
 # Watch mode
 npm run test:watch
 ```
 
+The SSH tests verify each file by size and SHA-256 over SFTP. They preserve uniquely named fixtures on both hosts. Set `TEST_FILE_MIB=32` to measure larger transfers.
+
+For a custom file writer, `setMtime` runs after `closeFile` publishes the file. Writers that need an open descriptor can implement `setMtimeBeforeClose` instead. The receiver awaits the selected callback before acknowledging the timestamp.
+
+If `closeFile` publishes a staged download, implement `abortFile` to close and remove the staging file on failure. The receiver verifies the checksum before publishing. Use `await transfer.cleanup()` when a transfer ends to wait for unfinished writers to release their resources.
+
 ## Web Demo
 
-The project includes a web demo located in `src/web` that demonstrates browser usage with xterm.js.
+The project includes a web demo located in `src/web-demo` that demonstrates browser usage with xterm.js.
 
 ```bash
 # Start the server (backend for SSH connections)

@@ -53,25 +53,23 @@ export function escapeData (data: Uint8Array, escapeCodes: number[][]): Uint8Arr
     return data
   }
 
+  // Index the negotiated mappings once per chunk. Duplicate mappings use the first match.
+  const byByte = new Int32Array(256).fill(-1)
+  for (const [byte, prefix, suffix] of escapeCodes) {
+    if (byByte[byte] === -1) byByte[byte] = ((prefix & 0xff) << 8) | (suffix & 0xff)
+  }
   const buf = new Uint8Array(data.length * 2)
-
   let idx = 0
   for (let i = 0; i < data.length; i++) {
-    let escapeIdx = -1
-    for (let j = 0; j < escapeCodes.length; j++) {
-      if (data[i] === escapeCodes[j][0]) {
-        escapeIdx = j
-        break
-      }
-    }
-    if (escapeIdx < 0) {
-      buf[idx++] = data[i]
+    const byte = data[i]
+    const pair = byByte[byte]
+    if (pair < 0) {
+      buf[idx++] = byte
     } else {
-      buf[idx++] = escapeCodes[escapeIdx][1]
-      buf[idx++] = escapeCodes[escapeIdx][2]
+      buf[idx++] = pair >>> 8
+      buf[idx++] = pair & 0xff
     }
   }
-
   return buf.subarray(0, idx)
 }
 
@@ -86,26 +84,22 @@ export function unescapeData (data: Uint8Array, escapeCodes: number[][]): Uint8A
     return data
   }
 
+  const byPrefix: number[][] = []
+  for (const [byte, prefix, suffix] of escapeCodes) {
+    const suffixes = byPrefix[prefix] ?? (byPrefix[prefix] = [])
+    suffixes[suffix] ??= byte
+  }
   const buf = new Uint8Array(data.length)
-
   let idx = 0
   for (let i = 0; i < data.length; i++) {
-    let escapeIdx = -1
-    if (i < data.length - 1) {
-      for (let j = 0; j < escapeCodes.length; j++) {
-        if (data[i] === escapeCodes[j][1] && data[i + 1] === escapeCodes[j][2]) {
-          escapeIdx = j
-          break
-        }
-      }
-    }
-    if (escapeIdx < 0) {
-      buf[idx++] = data[i]
+    const prefix = data[i]
+    const byte = byPrefix[prefix]?.[data[i + 1]]
+    if (byte === undefined) {
+      buf[idx++] = prefix
     } else {
-      buf[idx++] = escapeCodes[escapeIdx][0]
+      buf[idx++] = byte
       i++
     }
   }
-
   return buf.subarray(0, idx)
 }

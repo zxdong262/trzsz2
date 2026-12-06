@@ -5,10 +5,20 @@
  */
 
 import { describe, test, expect } from 'vitest'
+import { runInNewContext } from 'node:vm'
 import { TrzszBuffer } from '../../src/lib/buffer'
 
 describe('TrzszBuffer', () => {
   describe('readLine', () => {
+    test('reads sliced typed arrays and ArrayBuffers created in another realm', async () => {
+      const buffer = new TrzszBuffer()
+      const view: Uint8Array = runInNewContext('Uint8Array.of(0, 65, 66, 0).subarray(1, 3)')
+      const tail: ArrayBuffer = runInNewContext('Uint8Array.of(67, 10).buffer')
+      buffer.addBuffer(view)
+      buffer.addBuffer(tail)
+      expect(await buffer.readLine()).toBe('ABC')
+    })
+
     test('should read line after add buffer', async () => {
       const tb = new TrzszBuffer()
       tb.addBuffer('test message\n')
@@ -17,14 +27,14 @@ describe('TrzszBuffer', () => {
 
     test('should read line before add buffer', async () => {
       const tb = new TrzszBuffer()
-      setTimeout(() => tb.addBuffer('test message\n'), 100)
+      queueMicrotask(() => tb.addBuffer('test message\n'))
       expect(await tb.readLine()).toBe('test message')
     })
 
     test('should read line from two buffers', async () => {
       const tb = new TrzszBuffer()
       tb.addBuffer('test ')
-      setTimeout(() => tb.addBuffer('message\n'), 100)
+      queueMicrotask(() => tb.addBuffer('message\n'))
       expect(await tb.readLine()).toBe('test message')
     })
 
@@ -53,14 +63,14 @@ describe('TrzszBuffer', () => {
       tb.addBuffer(partA)
       tb.addBuffer(partB)
       tb.addBuffer(partC)
-      setTimeout(() => tb.addBuffer('D\n'), 100)
+      queueMicrotask(() => tb.addBuffer('D\n'))
       expect(await tb.readLine()).toBe(partA + partB + partC + 'D')
     })
 
     test('should read line from blob', async () => {
       const tb = new TrzszBuffer()
       tb.addBuffer(new Blob(['test ']))
-      setTimeout(() => tb.addBuffer(new Blob(['message\n'])), 100)
+      queueMicrotask(() => tb.addBuffer(new Blob(['message\n'])))
       expect(await tb.readLine()).toBe('test message')
     })
 
@@ -92,7 +102,7 @@ describe('TrzszBuffer', () => {
       for (let i = 0; i < uint8.length; i++) {
         uint8[i] = i & 0xff
       }
-      setTimeout(() => tb.addBuffer(uint8.buffer), 100)
+      queueMicrotask(() => tb.addBuffer(uint8.buffer))
       expect(await tb.readBinary(100)).toStrictEqual(uint8.subarray(0, 100))
       expect(await tb.readBinary(200)).toStrictEqual(uint8.subarray(100))
     })
@@ -104,7 +114,7 @@ describe('TrzszBuffer', () => {
         uint8[i] = i & 0xff
       }
       tb.addBuffer(uint8.subarray(0, 100))
-      setTimeout(() => tb.addBuffer(uint8.buffer.slice(100)), 100)
+      queueMicrotask(() => tb.addBuffer(uint8.buffer.slice(100)))
       expect(await tb.readBinary(200)).toStrictEqual(uint8)
       tb.addBuffer(uint8.buffer)
       expect(await tb.readBinary(200)).toStrictEqual(uint8)
@@ -120,9 +130,37 @@ describe('TrzszBuffer', () => {
 
     test('should stop while reading', async () => {
       const tb = new TrzszBuffer()
-      setTimeout(() => tb.stopBuffer(), 100)
+      queueMicrotask(() => tb.stopBuffer())
       await expect(tb.readLine()).rejects.toThrow('Stopped')
     })
+  })
+
+  test('later protocol reads preserve bytes retained by a file writer', async () => {
+    const tb = new TrzszBuffer()
+    tb.addBuffer('abcd#SUCC:4\n')
+    const first = await tb.readBinary(2)
+    const second = await tb.readBinary(2)
+    expect(await tb.readLine()).toBe('#SUCC:4')
+    expect([...first, ...second]).toEqual([97, 98, 99, 100])
+  })
+
+  test('draining drops the unread tail of a partially consumed frame', async () => {
+    const tb = new TrzszBuffer()
+    tb.addBuffer('used\nstale\n')
+    expect(await tb.readLine()).toBe('used')
+    tb.drainBuffer()
+    tb.addBuffer('fresh\n')
+    expect(await tb.readLine()).toBe('fresh')
+  })
+
+  test('stopping during a fragmented read rejects it and permits the next read', async () => {
+    const tb = new TrzszBuffer()
+    tb.addBuffer(new Blob(['ab']))
+    const pending = tb.readBinary(4)
+    tb.stopBuffer()
+    await expect(pending).rejects.toThrow('Stopped')
+    tb.addBuffer('next\n')
+    expect(await tb.readLine()).toBe('next')
   })
 
   describe('drainBuffer', () => {
@@ -133,6 +171,43 @@ describe('TrzszBuffer', () => {
       tb.addBuffer('new message\n')
       expect(await tb.readLine()).toBe('new message')
     })
+  })
+
+  test('serializes mixed reads in call order for both cached and delayed input', async () => {
+    const tb = new TrzszBuffer()
+    tb.addBuffer('skip\na\nbc')
+    await tb.readLine()
+    const line = tb.readLine()
+    const bytes = tb.readBinary(3)
+    const windows = tb.readLineOnWindows()
+    tb.addBuffer('d#MTIME:-42!')
+    expect(await Promise.all([line, bytes, windows])).toEqual(['a', Uint8Array.of(98, 99, 100), '#MTIME:-42'])
+  })
+
+  test('draining cancels cached and queued reads without consuming replacement input', async () => {
+    const tb = new TrzszBuffer()
+    tb.addBuffer('used\nstale\n')
+    await tb.readLine()
+    const old = Promise.allSettled([tb.readLine(), tb.readLine()])
+    tb.drainBuffer()
+    tb.addBuffer('new\n')
+    expect((await old).map(result => result.status)).toEqual(['rejected', 'rejected'])
+    expect(await tb.readLine()).toBe('new')
+  })
+
+  test('a pending Blob conversion does not block cancellation or consume future input', async () => {
+    let finish: (value: ArrayBuffer) => void = () => {}
+    const blob = new Blob()
+    blob.arrayBuffer = async () => await new Promise(resolve => { finish = resolve })
+    const tb = new TrzszBuffer()
+    tb.addBuffer(blob)
+    const pending = tb.readLine()
+    tb.stopBuffer()
+    await expect(pending).rejects.toThrow('Stopped')
+    tb.addBuffer('next\n')
+    const next = tb.readLine()
+    finish(new Uint8Array([10]).buffer)
+    expect(await next).toBe('next')
   })
 
   describe('readLineOnWindows', () => {
