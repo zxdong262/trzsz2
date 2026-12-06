@@ -11,7 +11,7 @@ import Pako from 'pako'
 /**
  * trzsz version
  */
-export const trzszVersion = '2.0.0'
+export const trzszVersion = '2.0.1'
 
 /**
  * Convert a string to Uint8Array.
